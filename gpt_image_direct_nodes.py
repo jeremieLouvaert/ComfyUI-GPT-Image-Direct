@@ -22,6 +22,7 @@ import io
 import json
 import os
 import time
+from urllib.parse import urlparse
 
 import numpy as np
 import torch
@@ -58,15 +59,15 @@ MODELS = [
 ]
 
 # USD per 1M tokens, from developers.openai.com/api/docs/pricing (2.6 rows checked 2026-11-08).
-# Keys: text_in, cached_in, image_in, image_out.
+# Keys: text_in, cached_in (cached text), image_in, cached_image_in, image_out.
 PRICE_PER_1M = {
-    "gpt-image-2.6-flare":    {"text_in": 5.00, "cached_in": 1.25, "image_in": 8.00, "image_out": 30.00},
-    "gpt-image-2.6-sunburst": {"text_in": 5.00, "cached_in": 1.25, "image_in": 8.00, "image_out": 30.00},
-    "gpt-image-2.5-flare":    {"text_in": 5.00, "cached_in": 1.25, "image_in": 8.00, "image_out": 30.00},
-    "gpt-image-2.5-sunburst": {"text_in": 5.00, "cached_in": 1.25, "image_in": 8.00, "image_out": 30.00},
-    "gpt-image-2":            {"text_in": 5.00, "cached_in": 1.25, "image_in": 8.00, "image_out": 30.00},
-    "gpt-image-1.5":          {"text_in": 5.00, "cached_in": 1.25, "image_in": 8.00, "image_out": 32.00},
-    "gpt-image-1-mini":       {"text_in": 2.00, "cached_in": 0.20, "image_in": 2.50, "image_out": 8.00},
+    "gpt-image-2.6-flare":    {"text_in": 5.00, "cached_in": 1.25, "image_in": 8.00, "cached_image_in": 2.00, "image_out": 30.00},
+    "gpt-image-2.6-sunburst": {"text_in": 5.00, "cached_in": 1.25, "image_in": 8.00, "cached_image_in": 2.00, "image_out": 30.00},
+    "gpt-image-2.5-flare":    {"text_in": 5.00, "cached_in": 1.25, "image_in": 8.00, "cached_image_in": 2.00, "image_out": 30.00},
+    "gpt-image-2.5-sunburst": {"text_in": 5.00, "cached_in": 1.25, "image_in": 8.00, "cached_image_in": 2.00, "image_out": 30.00},
+    "gpt-image-2":            {"text_in": 5.00, "cached_in": 1.25, "image_in": 8.00, "cached_image_in": 2.00, "image_out": 30.00},
+    "gpt-image-1.5":          {"text_in": 5.00, "cached_in": 1.25, "image_in": 8.00, "cached_image_in": 2.00, "image_out": 32.00},
+    "gpt-image-1-mini":       {"text_in": 2.00, "cached_in": 0.20, "image_in": 2.50, "cached_image_in": 0.25, "image_out": 8.00},
 }
 
 # Rough pre-flight estimate of OUTPUT tokens per quality at ~1MP so the console
@@ -136,8 +137,34 @@ MAX_REFERENCE_IMAGES = 16
 
 def _comfy_root():
     if folder_paths:
+        base = getattr(folder_paths, "base_path", None)
+        if base:
+            return base
         return os.path.dirname(folder_paths.get_output_directory())
     return os.path.dirname(os.path.abspath(__file__))
+
+
+def _validate_api_base(api_base):
+    """Require HTTPS (or localhost/127.0.0.1 HTTP) and warn loudly on non-default endpoints."""
+    base = (api_base or DEFAULT_API_BASE).strip().rstrip("/")
+    parsed = urlparse(base)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme == "https":
+        if not host:
+            raise ValueError(f"{LOG} invalid api_base URL: {base!r}")
+    elif scheme == "http" and host in ("localhost", "127.0.0.1", "::1"):
+        pass
+    else:
+        raise ValueError(
+            f"{LOG} api_base must use https:// (or http://localhost / http://127.0.0.1), got {base!r}"
+        )
+    if base != DEFAULT_API_BASE:
+        print(
+            f"{LOG} WARNING: using custom api_base '{base}' instead of '{DEFAULT_API_BASE}'. "
+            "Your OpenAI Bearer API key will be sent to this host."
+        )
+    return base
 
 
 def _resolve_api_key(api_key_input=""):
@@ -224,11 +251,18 @@ def _get_output_dir():
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), "output")
 
 
+_SAVE_COUNTER = 0
+
+
 def _output_path(ext, index):
+    global _SAVE_COUNTER
     out_dir = os.path.join(_get_output_dir(), "gpt_image_direct")
     os.makedirs(out_dir, exist_ok=True)
-    stamp = time.strftime("%Y%m%d_%H%M%S")
-    return os.path.join(out_dir, f"gpt_image_{stamp}_{index:02d}.{ext}")
+    now = time.time()
+    ms = int((now % 1.0) * 1000)
+    stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(now))
+    _SAVE_COUNTER = (_SAVE_COUNTER + 1) % 10000
+    return os.path.join(out_dir, f"gpt_image_{stamp}_{ms:03d}_{_SAVE_COUNTER:04d}_{index:02d}.{ext}")
 
 
 def _save_bytes(raw, ext, index):
@@ -306,17 +340,26 @@ def compute_cost(model, usage):
         text_in = int(usage.get("input_tokens", 0) or 0)
     out = int(usage.get("output_tokens", 0) or 0)
 
-    # Cached tokens are billed at the cached rate; OpenAI reports them as part
-    # of the input totals, so subtract them from the uncached buckets.
-    cached_remaining = cached_in
-    image_uncached = max(0, image_in - cached_remaining)
-    cached_remaining = max(0, cached_remaining - image_in)
-    text_uncached = max(0, text_in - cached_remaining)
+    # Cached tokens are billed at the cached text or cached image rate; OpenAI
+    # reports them as part of the input totals, so subtract them from the
+    # uncached buckets. Prefer explicit cached_tokens_details when present.
+    cached_details = details.get("cached_tokens_details") or usage.get("cached_tokens_details") or {}
+    if cached_details and ("text_tokens" in cached_details or "image_tokens" in cached_details):
+        cached_text = int(cached_details.get("text_tokens", 0) or 0)
+        cached_image = int(cached_details.get("image_tokens", 0) or 0)
+        if cached_in == 0:
+            cached_in = cached_text + cached_image
+    else:
+        cached_image = min(image_in, cached_in)
+        cached_text = max(0, cached_in - cached_image)
+    image_uncached = max(0, image_in - cached_image)
+    text_uncached = max(0, text_in - cached_text)
 
     usd = (
         text_uncached * rates["text_in"]
+        + cached_text * rates["cached_in"]
         + image_uncached * rates["image_in"]
-        + cached_in * rates["cached_in"]
+        + cached_image * rates.get("cached_image_in", rates["cached_in"])
         + out * rates["image_out"]
     ) / 1_000_000.0
     return usd, {"text_in": text_in, "image_in": image_in, "cached_in": cached_in, "out": out}
@@ -360,12 +403,15 @@ def _post(url, api_key, timeout, json_body=None, data=None, files=None):
     if requests is None:
         raise ImportError(f"{LOG} the `requests` package is missing. Run: pip install requests")
     headers = {"Authorization": f"Bearer {api_key}"}
+    req_exc = getattr(requests.exceptions, "RequestException", Exception)
     try:
         resp = requests.post(url, headers=headers, json=json_body, data=data, files=files, timeout=timeout)
     except requests.exceptions.Timeout:
         raise RuntimeError(f"{LOG} request timed out after {timeout}s. Raise timeout_sec for max quality / 4K.")
     except requests.exceptions.ConnectionError as e:
         raise RuntimeError(f"{LOG} could not reach {url}: {e}")
+    except req_exc as e:
+        raise RuntimeError(f"{LOG} HTTP request failed: {e}")
     if resp.status_code >= 400:
         raise RuntimeError(_friendly_http_error(resp.status_code, resp.text))
     try:
@@ -520,7 +566,7 @@ class GPTImageGenerate:
         prompt = prompt.strip()
 
         resolved_key = _resolve_api_key(api_key)
-        base = (api_base or DEFAULT_API_BASE).strip().rstrip("/")
+        base = _validate_api_base(api_base)
 
         quality = _resolve_quality(model, quality)
         size_str = _resolve_size(model, size, custom_width, custom_height)
@@ -588,6 +634,9 @@ class GPTImageGenerate:
             model, quality, size_str or "auto", background, output_format,
             str(n), str(seed), ref_hash,
         ]
+            + ([f"compression={int(output_compression)}"] if output_format in ("jpeg", "webp") else [])
+            + ([f"moderation={moderation}"] if moderation != "low" else [])
+            + ([f"fidelity={input_fidelity}"] if ref_pils and input_fidelity != "auto" else [])
             + ([f"complexity={complexity}"] if complexity != "auto" else [])
             + ([f"gif={frame_count}x{frame_duration_ms}ms"] if is_gif else [])
             + ([f"svg={svg_model.strip()}"] if is_svg else [])
@@ -646,7 +695,10 @@ class GPTImageGenerate:
             pil.load()
             if pil.mode not in ("RGB", "RGBA"):
                 pil = pil.convert("RGBA" if "A" in pil.getbands() else "RGB")
-            saved.append(os.path.basename(_save_image(pil, ext, idx)))
+            if output_format in ("jpeg", "webp"):
+                saved.append(os.path.basename(_save_bytes(raw, ext, idx)))
+            else:
+                saved.append(os.path.basename(_save_image(pil, ext, idx)))
             img_t, mask_t = _pil_to_tensors(pil)
             image_tensors.append(img_t)
             mask_tensors.append(mask_t)

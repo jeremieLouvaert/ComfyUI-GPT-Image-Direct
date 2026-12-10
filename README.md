@@ -12,7 +12,7 @@ ComfyUI's built-in OpenAI partner node bills through Comfy.org credits. Its own 
 
 | Node | What it does |
 |------|--------------|
-| **GPT Image Generate (Direct API)** | Text-to-image, or edit up to 16 reference images with an optional inpaint mask. Outputs the image batch, an alpha mask (for transparent backgrounds), a `cost_info` string and a `cache_key`. |
+| **GPT Image Generate (Direct API)** | Text-to-image, or edit up to 16 reference images with an optional inpaint mask. Outputs the image batch, an alpha mask (for transparent backgrounds), a `cost_info` string, a `cache_key`, and an `svg` string. |
 
 Category: `AKURATE/GPT Image Direct`
 
@@ -74,13 +74,13 @@ Get a key at https://platform.openai.com/api-keys. GPT Image models need a one-t
 
 USD per 1M tokens, OpenAI list price as of 2026-11-08:
 
-| Model | Text in | Cached in | Image in | Image out |
-|-------|---------|-----------|----------|-----------|
-| gpt-image-2.6-flare / sunburst | 5.00 | 1.25 | 8.00 | 30.00 |
-| gpt-image-2.5-flare / sunburst | 5.00 | 1.25 | 8.00 | 30.00 |
-| gpt-image-2 | 5.00 | 1.25 | 8.00 | 30.00 |
-| gpt-image-1.5 | 5.00 | 1.25 | 8.00 | 32.00 |
-| gpt-image-1-mini | 2.00 | 0.20 | 2.50 | 8.00 |
+| Model | Text in | Cached text in | Image in | Cached image in | Image out |
+|-------|---------|----------------|----------|-----------------|-----------|
+| gpt-image-2.6-flare / sunburst | 5.00 | 1.25 | 8.00 | 2.00 | 30.00 |
+| gpt-image-2.5-flare / sunburst | 5.00 | 1.25 | 8.00 | 2.00 | 30.00 |
+| gpt-image-2 | 5.00 | 1.25 | 8.00 | 2.00 | 30.00 |
+| gpt-image-1.5 | 5.00 | 1.25 | 8.00 | 2.00 | 32.00 |
+| gpt-image-1-mini | 2.00 | 0.20 | 2.50 | 0.25 | 8.00 |
 
 The node multiplies the `usage` counts the API returns by this table. Update `PRICE_PER_1M` in `gpt_image_direct_nodes.py` if OpenAI changes prices.
 

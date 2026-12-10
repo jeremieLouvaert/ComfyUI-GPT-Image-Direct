@@ -13,7 +13,7 @@ Run with the embedded python:
   F:/.../python_embeded/python.exe tools/test_gpt_image_direct.py
 
 Pass --live to additionally fire ONE real low-quality 1024x1024 Flare call
-(needs openai_api_key.txt in the ComfyUI root or OPENAI_API_KEY). ~$0.006.
+(needs openai_api_key.txt in the ComfyUI root or OPENAI_API_KEY). ~$0.025.
 """
 
 import base64
@@ -84,7 +84,10 @@ def run_offline():
     os.environ["OPENAI_API_KEY"] = "sk-test-not-real"
     gid.folder_paths = None  # keep mock outputs out of the real ComfyUI output folder
     node = gid.GPTImageGenerate()
-    fake_requests = types.SimpleNamespace(post=None, exceptions=types.SimpleNamespace(Timeout=Exception, ConnectionError=Exception))
+    fake_requests = types.SimpleNamespace(
+        post=None,
+        exceptions=types.SimpleNamespace(Timeout=Exception, ConnectionError=Exception, RequestException=Exception),
+    )
     gid.requests = fake_requests
 
     # ---- 1. generation JSON path --------------------------------------------
@@ -121,7 +124,19 @@ def run_offline():
     check(usd_mini < usd, "mini cheaper than sunburst (negative control on rate table)")
     usd_cached, _ = gid.compute_cost("gpt-image-2", {"input_tokens": 1100, "output_tokens": 0,
                                      "input_tokens_details": {"text_tokens": 100, "image_tokens": 1000, "cached_tokens": 1000}})
-    check(abs(usd_cached - (100 * 5 + 1000 * 1.25) / 1e6) < 1e-9, "cached image tokens billed at cached rate")
+    check(abs(usd_cached - (100 * 5 + 1000 * 2.00) / 1e6) < 1e-9, "cached image tokens billed at cached_image_in rate")
+    usd_cached_split, _ = gid.compute_cost(
+        "gpt-image-2",
+        {"input_tokens": 1100, "output_tokens": 0,
+         "input_tokens_details": {
+             "text_tokens": 100, "image_tokens": 1000, "cached_tokens": 550,
+             "cached_tokens_details": {"text_tokens": 50, "image_tokens": 500},
+         }},
+    )
+    check(
+        abs(usd_cached_split - (50 * 5.00 + 50 * 1.25 + 500 * 8.00 + 500 * 2.00) / 1e6) < 1e-9,
+        "cached_tokens_details splits cached text and cached image rates",
+    )
     wrong, _ = gid.compute_cost("gpt-image-2.5-flare", {"output_tokens": 196})
     check(abs(wrong - 0.00588) < 1e-9 and wrong != expected, "negative control: different usage -> different cost")
 
@@ -150,6 +165,8 @@ def run_offline():
     a = np.array(mask_png.getchannel("A"))
     check(a[10, 10] == 0 and a[290, 10] == 255, "alpha 0 in repaint region, 255 elsewhere")
     check(cache_key.split("|")[7] != "", "cache_key carries ref hash")
+    check("|compression=80|" in cache_key and "|moderation=auto|" in cache_key and "|fidelity=high|" in cache_key,
+          "cache_key includes compression, moderation, and input_fidelity")
 
     # ---- 4. multi-ref field name + batch + downscale ---------------------------
     print("[4] multi-ref")
@@ -318,11 +335,22 @@ def run_offline():
     except ValueError:
         check(True, "control: svg with references rejected")
 
+    # api_base security: reject non-HTTPS remote URLs, allow localhost HTTP
+    for bad_base in ("http://evil.example.com/v1", "http://localhost.evil.com/v1", "ftp://api.openai.com/v1"):
+        try:
+            gid._validate_api_base(bad_base)
+            check(False, f"insecure api_base {bad_base} should be rejected")
+        except ValueError:
+            check(True, f"insecure api_base {bad_base} rejected")
+    check(gid._validate_api_base("http://127.0.0.1:8080/v1") == "http://127.0.0.1:8080/v1", "localhost HTTP api_base allowed")
+
     # markup: LoadImage pair -> transparent PNG part sized to image_1
     CAPTURED.clear()
     fake_requests.post = make_fake_post(usage={"output_tokens": 10})
-    mk = torch.zeros(1, 50, 80, 3); mk[0, 10:20, 10:20, 0] = 1.0
-    mk_mask = torch.ones(1, 50, 80); mk_mask[0, 10:20, 10:20] = 0.0   # opaque only where drawn
+    mk = torch.zeros(1, 50, 80, 3)
+    mk[0, 10:20, 10:20, 0] = 1.0
+    mk_mask = torch.ones(1, 50, 80)
+    mk_mask[0, 10:20, 10:20] = 0.0  # opaque only where drawn
     node.generate(prompt="remove the circled vase", model="gpt-image-2.6-flare", quality="low", size="auto",
                   output_format="png", n=1, image_1=torch.rand(1, 100, 160, 3),
                   markup=mk, markup_mask=mk_mask, **base)
